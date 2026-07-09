@@ -5,12 +5,24 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 )
+
+// cCommand runs a helper with a neutral locale.
+//
+// This is not cosmetic. `sysctl -n vm.swapusage` prints "33641,94M" under a
+// French locale; ParseFloat rejects the comma and the swap figure silently
+// reads as zero — a bug visible only to the users the translation exists for.
+func cCommand(name string, args ...string) *exec.Cmd {
+	cmd := exec.Command(name, args...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "LC_NUMERIC=C", "LANG=C")
+	return cmd
+}
 
 // MemStats mirrors the breakdown Activity Monitor shows.
 type MemStats struct {
@@ -42,7 +54,7 @@ func ReadMemStats() (MemStats, error) {
 	}
 	m.Total = total
 
-	out, err := exec.Command("/usr/bin/vm_stat").Output()
+	out, err := cCommand("/usr/bin/vm_stat").Output()
 	if err != nil {
 		return m, fmt.Errorf("vm_stat: %w", err)
 	}
@@ -89,7 +101,7 @@ func ReadMemStats() (MemStats, error) {
 // sysctlInt reads an integer sysctl. The stdlib syscall package exposes only a
 // 32-bit accessor on darwin, and hw.memsize overflows it.
 func sysctlInt(name string) (int64, error) {
-	out, err := exec.Command("/usr/sbin/sysctl", "-n", name).Output()
+	out, err := cCommand("/usr/sbin/sysctl", "-n", name).Output()
 	if err != nil {
 		return 0, err
 	}
@@ -99,7 +111,7 @@ func sysctlInt(name string) (int64, error) {
 // readSwapUsed parses `sysctl -n vm.swapusage`; a missing value is not fatal.
 // Output looks like: total = 3072.00M  used = 1234.50M  free = 1837.50M
 func readSwapUsed() int64 {
-	out, err := exec.Command("/usr/sbin/sysctl", "-n", "vm.swapusage").Output()
+	out, err := cCommand("/usr/sbin/sysctl", "-n", "vm.swapusage").Output()
 	if err != nil {
 		return 0
 	}
@@ -135,7 +147,7 @@ func parseSizeSuffix(s string) int64 {
 // that maps them, so these numbers sum to more than the machine's RAM. They
 // rank reliably; they do not add up.
 func TopProcs(limit int) ([]Proc, error) {
-	out, err := exec.Command("/bin/ps", "-axo", "pid=,rss=,comm=").Output()
+	out, err := cCommand("/bin/ps", "-axo", "pid=,rss=,comm=").Output()
 	if err != nil {
 		return nil, fmt.Errorf("ps: %w", err)
 	}

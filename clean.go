@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -72,7 +71,7 @@ func suggestions(home string) []Suggestion {
 }
 
 func goModCache() string {
-	out, err := exec.Command("go", "env", "GOMODCACHE").Output()
+	out, err := cCommand("go", "env", "GOMODCACHE").Output()
 	if err != nil {
 		return ""
 	}
