@@ -127,7 +127,7 @@ func TestDeleteContentsDoesNotFollowSymlinks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := DeleteContents(cache); err != nil {
+	if _, _, err := DeleteContents(cache, &Counter{}); err != nil {
 		t.Fatalf("DeleteContents: %v", err)
 	}
 

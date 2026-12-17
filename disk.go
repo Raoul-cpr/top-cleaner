@@ -3,6 +3,7 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -31,6 +32,7 @@ type Scanner struct {
 	sem      chan struct{}
 
 	denied atomic.Int64
+	count  *Counter // live progress; includes every link of a hardlinked file
 
 	seenMu sync.Mutex
 	seen   map[[2]uint64]struct{} // dev+inode of multiply-linked files
@@ -55,6 +57,11 @@ var skipPaths = map[string]bool{
 	"/private/var/vm": true, // swapfiles: huge, meaningless, unreadable
 }
 
+// sfDataless marks a cloud placeholder (iCloud, OneDrive, Dropbox, …). Listing
+// such a directory makes macOS fetch it from the network: the scan would stall,
+// or hang offline, to measure something that occupies no local space.
+const sfDataless = 0x40000000 // SF_DATALESS in <sys/stat.h>
+
 // DefaultParallelism is deliberately far above the core count: a walker spends
 // nearly all its time blocked in readdir/lstat, where it holds no CPU. Sizing
 // the pool to NumCPU leaves the disk queue starved.
@@ -78,6 +85,7 @@ func NewScanner(root string, apparent bool, par int) (*Scanner, error) {
 		apparent: apparent,
 		sem:      make(chan struct{}, par),
 		seen:     make(map[[2]uint64]struct{}),
+		count:    &Counter{},
 	}, nil
 }
 
@@ -132,6 +140,9 @@ func (s *Scanner) walk(n *Node) {
 		}
 
 		if e.IsDir() {
+			if st.Flags&sfDataless != 0 {
+				continue
+			}
 			child := &Node{Name: name, Path: full}
 			n.Children = append(n.Children, child)
 			select {
@@ -150,16 +161,18 @@ func (s *Scanner) walk(n *Node) {
 		if !info.Mode().IsRegular() {
 			continue
 		}
+		s.count.files.Add(1)
 		// A hardlinked file occupies its blocks once, not once per link.
 		if st.Nlink > 1 && !s.claim(st) {
 			continue
 		}
 
+		size := st.Blocks * 512
 		if s.apparent {
-			n.Size += st.Size
-		} else {
-			n.Size += st.Blocks * 512
+			size = st.Size
 		}
+		n.Size += size
+		s.count.bytes.Add(size)
 		n.Files++
 	}
 	wg.Wait()
@@ -216,11 +229,29 @@ func VolumeUsage(path string) (Usage, error) {
 	return Usage{Total: total, Free: free, Used: total - free}, nil
 }
 
-// DirSize measures one directory with the same rules as a full scan.
-func DirSize(path string) (int64, error) {
+// Measure sizes one directory with the same rules as a full scan. files counts
+// every regular file, hardlinks included: it is the number of unlinks needed to
+// empty the directory.
+//
+// An unreadable root is an error, not a size of zero: macOS privacy protection
+// (TCC) blocks ~/.Trash unless the terminal has Full Disk Access, and "empty"
+// would be a lie.
+func Measure(path string, c *Counter) (size, files int64, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	_, err = f.Readdirnames(1)
+	f.Close()
+	if err != nil && err != io.EOF {
+		return 0, 0, err
+	}
 	s, err := NewScanner(path, false, 0)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return s.Scan(path).Size, nil
+	s.count = c
+	before := c.files.Load()
+	size = s.Scan(path).Size
+	return size, c.files.Load() - before, nil
 }

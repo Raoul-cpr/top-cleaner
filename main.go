@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const version = "0.1.1"
+const version = "0.2.0"
 
 func main() {
 	initLang()
@@ -188,10 +188,15 @@ func cmdOverview(args []string) error {
 
 func scan(root string, apparent bool, par int) (*Node, *Scanner, time.Duration, error) {
 	start := time.Now()
+	home, _ := HomeDir()
 	sc, err := NewScanner(root, apparent, par)
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	stop := startProgress(func() string {
+		return fmt.Sprintf(t("progress.scan"), tildify(root, home), sc.count.files.Load(), humanize(sc.count.bytes.Load()))
+	})
 	tree := sc.Scan(root)
+	stop()
 	return tree, sc, time.Since(start), nil
 }

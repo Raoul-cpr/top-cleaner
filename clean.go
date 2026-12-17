@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 )
 
 // Target is a directory whose contents are known to be regenerable. The set is
@@ -41,11 +42,13 @@ func registry(home string) []Target {
 		{ID: "go-build", Path: j("Library", "Caches", "go-build")},
 		{ID: "npm", Path: j(".npm", "_cacache")},
 		{ID: "yarn", Path: j("Library", "Caches", "Yarn")},
+		{ID: "yarn-berry", Path: j(".yarn", "berry", "cache")},
 		{ID: "pnpm", Path: j("Library", "pnpm", "store"), Note: "note.pnpm"},
 		{ID: "bun", Path: j(".bun", "install", "cache")},
 		{ID: "deno", Path: j("Library", "Caches", "deno")},
 		{ID: "pip", Path: j("Library", "Caches", "pip")},
-		{ID: "uv", Path: j("Library", "Caches", "uv")},
+		{ID: "uv", Path: j(".cache", "uv")}, // uv uses the XDG path on macOS too
+		{ID: "uv-old", Path: j("Library", "Caches", "uv")},
 		{ID: "cargo", Path: j(".cargo", "registry", "cache")},
 		{ID: "gradle", Path: j(".gradle", "caches"), Note: "note.gradle"},
 		{ID: "cocoapods", Path: j("Library", "Caches", "CocoaPods")},
@@ -53,6 +56,11 @@ func registry(home string) []Target {
 		{ID: "playwright", Path: j("Library", "Caches", "ms-playwright"), Note: "note.playwright"},
 		{ID: "puppeteer", Path: j(".cache", "puppeteer")},
 		{ID: "electron", Path: j("Library", "Caches", "electron")},
+		// Not everyone is a developer: without these, most Macs have nothing to clean.
+		{ID: "chrome", Path: j("Library", "Caches", "Google", "Chrome"), Note: "note.browser"},
+		{ID: "firefox", Path: j("Library", "Caches", "Firefox"), Note: "note.browser"},
+		{ID: "brave", Path: j("Library", "Caches", "BraveSoftware"), Note: "note.browser"},
+		{ID: "edge", Path: j("Library", "Caches", "Microsoft Edge"), Note: "note.browser"},
 	}
 }
 
@@ -80,7 +88,8 @@ func goModCache() string {
 
 type found struct {
 	Target
-	Size int64
+	Size  int64
+	Files int64
 }
 
 // checkIDs rejects any --only value that names no target, listing what exists.
@@ -113,6 +122,10 @@ func cmdClean(args []string) error {
 		return err
 	}
 
+	// Say it once, rather than refusing every target and concluding "nothing".
+	if os.Geteuid() == 0 {
+		return refuse("err.root")
+	}
 	home, err := HomeDir()
 	if err != nil {
 		return err
@@ -130,7 +143,14 @@ func cmdClean(args []string) error {
 	}
 
 	var hits []found
+	var denied, ignored []string
 	var total int64
+	var scanned Counter
+	var current atomic.Value
+	current.Store("")
+	stop := startProgress(func() string {
+		return fmt.Sprintf(t("progress.scan"), current.Load(), scanned.files.Load(), humanize(scanned.bytes.Load()))
+	})
 	for _, tgt := range registry(home) {
 		if len(filter) > 0 && !filter[tgt.ID] {
 			continue
@@ -138,22 +158,38 @@ func cmdClean(args []string) error {
 		real, err := ValidatePath(tgt.Path)
 		if err != nil {
 			if errors.Is(err, ErrRefused) {
-				// A registry entry that fails validation is a bug in the registry.
-				fmt.Fprintf(os.Stderr, "%s  %s: %v\n", warn(t("clean.ignored")), tgt.ID, err)
+				// A registry bug, or a cache the user moved behind a symlink.
+				ignored = append(ignored, fmt.Sprintf("%s: %v", tgt.ID, err))
+			} else if errors.Is(err, os.ErrPermission) {
+				denied = append(denied, tgt.ID)
 			}
 			continue // most often: does not exist
 		}
 		tgt.Path = real
-		size, err := DirSize(real)
+		current.Store(tgt.ID)
+		size, files, err := Measure(real, &scanned)
+		if errors.Is(err, os.ErrPermission) {
+			denied = append(denied, tgt.ID)
+		}
 		if err != nil || size == 0 {
 			continue
 		}
-		hits = append(hits, found{Target: tgt, Size: size})
+		hits = append(hits, found{Target: tgt, Size: size, Files: files})
 		total += size
+	}
+	stop()
+
+	for _, msg := range ignored {
+		fmt.Fprintf(os.Stderr, "%s  %s\n", warn(t("clean.ignored")), msg)
+	}
+	if len(denied) > 0 {
+		fmt.Fprintf(os.Stderr, "\n%s %s\n%s\n", warn(t("clean.denied")), strings.Join(denied, ", "), t("clean.denied.fix"))
 	}
 
 	if len(hits) == 0 {
-		fmt.Println(t("clean.nothing"))
+		if len(denied) == 0 {
+			fmt.Println(t("clean.nothing"))
+		}
 		printSuggestions(os.Stdout, home)
 		return nil
 	}
@@ -198,10 +234,18 @@ func cmdClean(args []string) error {
 			fmt.Fprintf(os.Stderr, "  %s %v\n", warn(t("clean.refused")), err)
 			continue
 		}
-		n, err := DeleteContents(real)
+		var done Counter
+		stop := startProgress(func() string {
+			files := done.files.Load()
+			frac := fraction(files, h.Files)
+			return fmt.Sprintf(t("progress.delete"), progressBar(frac, 20), int(frac*100),
+				h.ID, files, h.Files, humanize(done.bytes.Load()))
+		})
+		n, failed, err := DeleteContents(real, &done)
+		stop()
 		freed += n
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "  %s %v\n", warn(t("clean.partial")), err)
+			fmt.Fprintf(os.Stderr, "  %s %s\n", warn(t("clean.partial")), fmt.Sprintf(t("clean.partial.msg"), failed, err))
 		}
 		fmt.Printf(t("clean.freed")+"\n", ok("✓"), humanize(n))
 	}
@@ -222,8 +266,17 @@ func printSuggestions(w io.Writer, home string) {
 	}
 	fmt.Fprintf(w, "\n%s\n", dim(t("suggest.header")))
 	for _, s := range live {
-		size, _ := DirSize(s.Path)
+		var c Counter
+		stop := startProgress(func() string {
+			return fmt.Sprintf(t("progress.scan"), tildify(s.Path, home), c.files.Load(), humanize(c.bytes.Load()))
+		})
+		size, _, err := Measure(s.Path, &c)
+		stop()
+		label := humanize(size)
+		if err != nil {
+			label = "?" // unreadable: no size is better than a wrong one
+		}
 		fmt.Fprintf(w, "  %10s  %s\n            %s\n            %s\n",
-			humanize(size), bold(s.Cmd), dim(tildify(s.Path, home)), dim(t(s.Why)))
+			label, bold(s.Cmd), dim(tildify(s.Path, home)), dim(t(s.Why)))
 	}
 }

@@ -143,48 +143,105 @@ func sameDevice(a, b string) error {
 	return nil
 }
 
-// DeleteContents removes everything inside dir, leaving dir itself in place.
+// DeleteContents removes everything inside dir, leaving dir itself in place, and
+// reports each file to c as it goes. It carries on past failures: failed is how
+// many entries remain because of one, err is the first.
 //
-// dir must already have passed ValidatePath. Children are re-checked for
-// device identity: a mount point appearing inside a cache directory is skipped
-// rather than descended into. Symlinked children are unlinked, not followed.
-func DeleteContents(dir string) (freed int64, err error) {
-	var dst syscall.Stat_t
-	if err := syscall.Lstat(dir, &dst); err != nil {
-		return 0, err
+// dir must already have passed ValidatePath. Device identity is re-checked at
+// every level, so a mount point anywhere below dir is left alone. Symlinks are
+// unlinked, not followed.
+//
+// freed counts a file only when its last link goes: unlinking one name of a
+// hardlinked file (pnpm, uv) gives nothing back to the disk.
+func DeleteContents(dir string, c *Counter) (freed int64, failed int, err error) {
+	var st syscall.Stat_t
+	if err := syscall.Lstat(dir, &st); err != nil {
+		return 0, 1, err
 	}
+	d := &deleter{dev: st.Dev, count: c}
+	d.empty(dir, &st)
+	return d.freed, d.failed, d.err
+}
 
-	ents, err := os.ReadDir(dir)
+type deleter struct {
+	dev    int32
+	count  *Counter
+	freed  int64
+	failed int
+	err    error
+}
+
+func (d *deleter) fail(err error) {
+	d.failed++
+	if d.err == nil {
+		d.err = err
+	}
+}
+
+// empty deletes the contents of dir, which want describes, and reports whether
+// nothing was left behind.
+func (d *deleter) empty(dir string, want *syscall.Stat_t) bool {
+	names, err := readNamesNoFollow(dir, want)
 	if err != nil {
-		return 0, err
+		d.fail(err)
+		return false
 	}
-	var firstErr error
-	for _, e := range ents {
-		child := filepath.Join(dir, e.Name())
+	clear := true
+	for _, name := range names {
+		child := filepath.Join(dir, name)
 
-		var cst syscall.Stat_t
-		if err := syscall.Lstat(child, &cst); err != nil {
-			continue
-		}
-		if cst.Dev != dst.Dev {
-			continue // mount point: not ours to delete
-		}
-
-		var size int64
-		if e.IsDir() {
-			size, _ = DirSize(child)
-		} else {
-			size = cst.Blocks * 512
-		}
-
-		// os.RemoveAll unlinks a symlink rather than following it.
-		if err := os.RemoveAll(child); err != nil {
-			if firstErr == nil {
-				firstErr = err
+		var st syscall.Stat_t
+		if err := syscall.Lstat(child, &st); err != nil {
+			if err != syscall.ENOENT {
+				d.fail(&os.PathError{Op: "lstat", Path: child, Err: err})
+				clear = false
 			}
 			continue
 		}
-		freed += size
+		if st.Dev != d.dev {
+			clear = false // mount point: not ours to delete
+			continue
+		}
+		mode := st.Mode & syscall.S_IFMT
+		if mode == syscall.S_IFDIR && !d.empty(child, &st) {
+			clear = false // already accounted for; rmdir would only fail again
+			continue
+		}
+		if err := os.Remove(child); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				d.fail(err)
+				clear = false
+			}
+			continue
+		}
+		if mode == syscall.S_IFDIR {
+			continue
+		}
+		if st.Nlink <= 1 {
+			d.freed += st.Blocks * 512
+			d.count.bytes.Add(st.Blocks * 512)
+		}
+		if mode == syscall.S_IFREG {
+			d.count.files.Add(1)
+		}
 	}
-	return freed, firstErr
+	return clear
+}
+
+// readNamesNoFollow lists dir only if it is still the directory we lstat'ed: if
+// it was swapped for a symlink in between, the open fails or the inode differs.
+func readNamesNoFollow(dir string, want *syscall.Stat_t) ([]string, error) {
+	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var got syscall.Stat_t
+	if err := syscall.Fstat(int(f.Fd()), &got); err != nil {
+		return nil, err
+	}
+	if got.Dev != want.Dev || got.Ino != want.Ino {
+		return nil, refuse("err.changed", dir)
+	}
+	return f.Readdirnames(-1)
 }
